@@ -1,0 +1,90 @@
+name: IGNIS 16 SP-16 ARM build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ignis-v0.1.patch'
+      - '.github/workflows/sp16-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ignis-sp16-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TOOLCHAIN_IMAGE: sp16-toolchain:v2-gcc13
+
+jobs:
+  build:
+    name: armel / glibc 2.13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned FreeSP16 source
+        uses: actions/checkout@v4
+        with:
+          repository: freesp16/freesp16
+          ref: 7424a21c905bf64bc2923ca3521be090a33d81aa
+          path: freesp16
+          persist-credentials: false
+      - name: Pinned Deck hardware layer
+        uses: actions/checkout@v4
+        with:
+          repository: freesp16/deck
+          ref: 8d3297f44b15708f442ed833814bceec390c03fd
+          path: deck
+          persist-credentials: false
+      - name: Apply and test IGNIS source modifications
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C freesp16 apply --check ../ignis-v0.1.patch
+          git -C freesp16 apply ../ignis-v0.1.patch
+          bash freesp16/ignis-tests/test-host.sh
+      - uses: docker/setup-buildx-action@v3
+      - name: SP-16 toolchain (GCC 13, armel, glibc 2.13)
+        uses: docker/build-push-action@v6
+        with:
+          context: deck/toolchains/sp16
+          tags: ${{ env.TOOLCHAIN_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=ignis-sp16-toolchain
+          cache-to: type=gha,mode=max,scope=ignis-sp16-toolchain
+      - name: Cross-compile and check glibc compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd freesp16
+          bash scripts/unit-build.sh "$TOOLCHAIN_IMAGE" -j"$(nproc)"
+          test -s deliverables/unit-armel/freesp16
+      - name: Package and validate USB app candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p USB_APP
+          cp freesp16/deliverables/unit-armel/freesp16 USB_APP/ignis16.bin
+          file USB_APP/ignis16.bin
+          readelf -h USB_APP/ignis16.bin | tee USB_APP/ARM_ELF_HEADER.txt
+          grep -Eq 'Class:[[:space:]]+ELF32' USB_APP/ARM_ELF_HEADER.txt
+          grep -Eq 'Machine:[[:space:]]+ARM' USB_APP/ARM_ELF_HEADER.txt
+          readelf -l USB_APP/ignis16.bin | grep -F '/lib/ld-linux.so.3'
+          curl --fail --location --retry 3 -o USB_APP/autoexec.bin https://github.com/freesp16/bootmenu/releases/download/v1.3.0/autoexec.bin
+          printf '%s  %s\n' '5501f0beb5b480c9d20adfbac8b55ca14c324dd8ad0aa3e7dfa9972d34089819' USB_APP/autoexec.bin | sha256sum -c -
+          cp README.md USB_APP/README.md
+          cp LICENSE USB_APP/LICENSE
+          cp ignis-v0.1.patch USB_APP/ignis-v0.1.patch
+          (cd USB_APP && sha256sum autoexec.bin ignis16.bin > SHA256SUMS)
+      - name: Upload candidate (not tested on physical SP-16)
+        uses: actions/upload-artifact@v4
+        with:
+          name: IGNIS16_V0.1_SP16_USB_TEST
+          path: USB_APP/
+          if-no-files-found: error
+          retention-days: 30
