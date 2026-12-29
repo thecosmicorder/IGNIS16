@@ -1,0 +1,352 @@
+--- /dev/null
++++ b/ignis-tests/generator.cpp
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++#include "domain/IgnisGenerate.h"
++#include "domain/StepEdits.h"
++#include "edit/CommandBus.h"
++#include "model/Project.h"
++#include <cassert>
++#include <iostream>
++using namespace domain::ignis;
++int main()
++{
++    long count = 0;
++    for (int length=1; length<=64; ++length)
++        for (int density=0; density<=100; ++density)
++        {
++            model::Pattern p;
++            p.trackLength[3] = length;
++            generate(p, 3, {Mode::Euclidean, density, 1});
++            int hits=0;
++            for (int i=0;i<length;++i) hits += !p.cells[3][i].empty();
++            assert(hits == (length*density+50)/100);
++            for (int i=length;i<64;++i) assert(p.cells[3][i].empty());
++            ++count;
++        }
++    for (int m=0;m<static_cast<int>(Mode::Count);++m)
++        for (std::uint32_t seed=0;seed<128;++seed)
++        {
++            model::Pattern p;
++            p.trackLength[0]=17;
++            p.cells[0][0]={model::Trig::Param, 112, 2, 3};
++            p.cells[0][1]={model::Trig::Half, 55, -2, 4};
++            p.cells[0][20].trig=model::Trig::Full;
++            p.cells[1][0].trig=model::Trig::Full;
++            p.setLock({1,0,model::LockSlot::Volume,70.0,model::LockChange::Hold});
++            auto before=p;
++            auto copy=p;
++            Settings cfg{static_cast<Mode>(m), 45, seed};
++            generate(p,0,cfg);
++            generate(copy,0,cfg);
++            assert(p==copy);
++            assert(p.locks==before.locks);
++            assert(p.cells[0][0]==before.cells[0][0]);
++            assert(p.cells[0][1].velocity==55 && p.cells[0][1].offset==-2 && p.cells[0][1].retrig==4);
++            assert(p.cells[0][20]==before.cells[0][20]);
++            assert(p.cells[1]==before.cells[1]);
++            assert(generate(p,-1,cfg)==0 && generate(p,16,cfg)==0);
++            ++count;
++        }
++    for (int mode=0; mode<4; ++mode)
++    {
++        model::Pattern p;
++        generate(p,0,{static_cast<Mode>(mode),100,8});
++        for(int i=0;i<16;++i) assert(p.cells[0][i].trig==model::Trig::Full);
++        generate(p,0,{static_cast<Mode>(mode),0,8});
++        for(int i=0;i<16;++i) assert(p.cells[0][i].empty());
++        ++count;
++    }
++    edit::CommandBus bus;
++    const auto original=bus.project().scenes[0].patterns[0];
++    assert(domain::generateSteps(bus,{0,0,0},{Mode::Euclidean,50,7})==8);
++    const auto edited=bus.project().scenes[0].patterns[0];
++    assert(edited!=original);
++    assert(bus.undo());
++    assert(bus.project().scenes[0].patterns[0]==original);
++    assert(bus.redo());
++    assert(bus.project().scenes[0].patterns[0]==edited);
++    std::cout << count << " generator cases passed; command bus generate/undo/redo passed\n";
++}
+--- /dev/null
++++ b/ignis-tests/test-host.sh
+@@ -0,0 +1,20 @@
++#!/usr/bin/env bash
++# Compile checks and standalone tests for the IGNIS changes, not a full desktop/device build.
++set -euo pipefail
++root=$(cd "$(dirname "$0")/.." && pwd)
++deck=$(cd "${DECK_DIR:-$root/../deck}" && pwd)
++work=$(mktemp -d)
++trap 'rm -rf "$work"' EXIT
++cd "$root"
++mkdir -p "$work/gui"
++python3 tools/gen/gen_theme.py resources/design/tokens.json "$work/gui/ThemeTokens.h"
++flags=(-std=c++20 -Wall -Wextra -Werror -include src/core/DeckNames.h -I src -I "$deck/src" -I "$work" -I third_party/clap/include)
++for f in src/domain/StepEdits.cpp src/gui/screens/sequence/SequenceScreen.cpp src/app/views/track/Sequence.cpp src/model/Model.cpp; do
++    echo "Checking $f"
++    "${CXX:-g++}" "${flags[@]}" -fsyntax-only "$f"
++done
++"${CXX:-g++}" "${flags[@]}" -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
++    ignis-tests/generator.cpp src/model/Model.cpp src/domain/StepEdits.cpp \
++    src/edit/{CommandBus,Commands,UndoStack,ChangeSet}.cpp src/params/Params.cpp \
++    "$deck/src/deck/os/posix/Time.cpp" -o "$work/generator-test"
++"$work/generator-test"
+--- a/src/app/CMakeLists.txt
++++ b/src/app/CMakeLists.txt
+@@ -22,7 +22,7 @@
+ 
+ # The app-info ELF note (.note.appinfo): the name, version and 128 x 128 icon (resources/icons/app-icon.png) the boot
+ # menu shows without running the program (the boot menu's docs/apps.md). deck_app_info(): deck's cmake/DeckApp.cmake.
+-deck_app_info(freesp16 NAME freesp16 VERSION ${PROJECT_VERSION} ID org.freesp16.app
++deck_app_info(freesp16 NAME "IGNIS 16" VERSION "0.1.0" ID org.ignis16.app
+               ICON ${PROJECT_SOURCE_DIR}/resources/icons/app-icon.png)
+ app_target_defaults(freesp16)
+ deck_deliverable(freesp16)
+--- a/src/app/views/track/Sequence.cpp
++++ b/src/app/views/track/Sequence.cpp
+@@ -86,6 +86,7 @@
+     Shared& sh;
+     gui::screens::SequenceView view;
+     TrackLengthValue trackLength;
++    std::uint32_t generatorSeed = 0x49c18a25u;
+ 
+     const gui::screens::SequenceView* fill()
+     {
+@@ -173,6 +174,17 @@
+     auto part = std::make_shared<SequencePart>(sh);
+     r.addView("sequence", [part] { return static_cast<const void*>(part->fill()); });
+     r.addValues(&part->trackLength);
++    r.addCommand("seq.generate", [part](const gui::UiCommand& c) {
++        using namespace domain::ignis;
++        if (c.b < 0 || c.b >= static_cast<int>(Mode::Count))
++            return false;
++        const int n = domain::generateSteps(part->sh.bus(), part->at(c.a),
++            {static_cast<Mode>(c.b), c.c, next(part->generatorSeed)});
++        char message[64];
++        std::snprintf(message, sizeof message, "IGNIS: %d step%s changed", n, n == 1 ? "" : "s");
++        part->sh.toast(message);
++        return true;
++    });
+     r.addCommand("seq.shift", [part](const gui::UiCommand& c) {
+         domain::shiftSteps(part->sh.bus(), part->at(c.a), c.b < 0 ? -1 : std::clamp(c.b, 0, 3), c.c);
+         return true;
+--- /dev/null
++++ b/src/domain/IgnisGenerate.h
+@@ -0,0 +1,82 @@
++// IGNIS generative pattern editing. SPDX-License-Identifier: AGPL-3.0-only
++#pragma once
++#include "model/Pattern.h"
++#include <algorithm>
++#include <cstdint>
++
++namespace domain::ignis
++{
++enum class Mode : int { Euclidean, Random, Markov, Turing, Sculpt, Count };
++
++struct Settings
++{
++    Mode mode = Mode::Euclidean;
++    int density = 50;
++    std::uint32_t seed = 1;
++};
++
++inline std::uint32_t next(std::uint32_t& v) noexcept
++{
++    if (v == 0) v = 0x9e3779b9u;
++    v ^= v << 13; v ^= v >> 17; v ^= v << 5;
++    return v;
++}
++
++inline bool chance(std::uint32_t& seed, int percent) noexcept
++{
++    return static_cast<int>(next(seed) % 100u) < std::clamp(percent, 0, 100);
++}
++
++// Edit-time generator, not a real-time probability processor. Retain track/step locks,
++// velocity, microtiming and ratchets, including on disabled steps. PARAM-only steps
++// remain unchanged. Never touch cells beyond the selected track's current length.
++inline int generate(model::Pattern& pattern, int track, Settings settings) noexcept
++{
++    if (track < 0 || track >= core::kTracks || settings.mode < Mode::Euclidean || settings.mode >= Mode::Count)
++        return 0;
++    const int length = pattern.trackSteps(track);
++    const int density = std::clamp(settings.density, 0, 100);
++    const int hits = (length * density + 50) / 100;
++    auto seed = settings.seed;
++    bool previous = false;
++    std::uint16_t shift = static_cast<std::uint16_t>(next(seed));
++    auto& cells = pattern.cells[static_cast<std::size_t>(track)];
++    int changed = 0;
++    for (int i = 0; i < length; ++i)
++    {
++        auto& cell = cells[static_cast<std::size_t>(i)];
++        const bool on = cell.trig == model::Trig::Full || cell.trig == model::Trig::Half;
++        bool trigger = false;
++        switch (settings.mode)
++        {
++        case Mode::Euclidean: trigger = (i * hits) % length < hits; break;
++        case Mode::Random: trigger = chance(seed, density); break;
++        case Mode::Markov:
++            // A two-state chain: retain the previous state 55% of the time;
++            // otherwise resample from the chosen density.
++            trigger = chance(seed, 55) ? previous : chance(seed, density);
++            break;
++        case Mode::Turing:
++        {
++            // Loop a 16-bit register, occasionally replacing the feedback bit.
++            // Density is the probability of a 1 when that feedback bit mutates.
++            trigger = (shift & 1u) != 0;
++            const bool feedback = chance(seed, 18) ? chance(seed, density) : trigger;
++            shift = static_cast<std::uint16_t>((shift >> 1) | (feedback ? 0x8000u : 0u));
++            break;
++        }
++        case Mode::Sculpt: trigger = chance(seed, density) ? !on : on; break;
++        case Mode::Count: break;
++        }
++        if (settings.mode != Mode::Sculpt && (density == 0 || density == 100))
++            trigger = density == 100;
++        previous = trigger;
++        if (cell.trig == model::Trig::Param || trigger == on)
++            continue;
++        // Half triggers keep their type when retained. Newly activated steps are FULL.
++        cell.trig = trigger ? model::Trig::Full : model::Trig::Off;
++        ++changed;
++    }
++    return changed;
++}
++} // namespace domain::ignis
+--- a/src/domain/StepEdits.cpp
++++ b/src/domain/StepEdits.cpp
+@@ -113,6 +113,16 @@
+     return n;
+ }
+ 
++int generateSteps(edit::CommandBus& bus, TrackPattern at, ignis::Settings settings)
++{
++    auto next = patternOf(bus.project(), at);
++    const int changed = ignis::generate(next, at.track, settings);
++    if (changed == 0)
++        return 0;
++    return bus.execute(edit::makeSetValue("IGNIS GENERATE", patternValue(at.scene, at.pattern),
++                                         std::move(next), edit::Coalesce::No)) ? changed : 0;
++}
++
+ bool shiftSteps(edit::CommandBus& bus, TrackPattern at, int bar, int detents)
+ {
+     const auto& now = patternOf(bus.project(), at);
+--- a/src/domain/StepEdits.h
++++ b/src/domain/StepEdits.h
+@@ -13,6 +13,7 @@
+ #pragma once
+ 
+ #include "core/Types.h"
++#include "domain/IgnisGenerate.h"
+ #include "model/Enums.h"
+ 
+ #include <cstdint>
+@@ -50,6 +51,7 @@
+ 
+ // False when nothing changed (no command was executed).
+ bool shiftSteps(edit::CommandBus&, TrackPattern, int bar, int detents);
++int generateSteps(edit::CommandBus&, TrackPattern, ignis::Settings);
+ // TRACK LENGTH: the track's own length in the pattern, 1–64 steps; 0 or the pattern's length = follow
+ // the pattern (stored as 0). Non-destructive:
+ // the cells past it are kept (a longer length brings them back). False when nothing changed.
+--- a/src/gui/screens/sequence/SequenceScreen.cpp
++++ b/src/gui/screens/sequence/SequenceScreen.cpp
+@@ -46,11 +46,13 @@
+ using Kind = hal::ControlEvent::Kind;
+ 
+ constexpr float kRowY = L::contentBottom - 96; // the button row: 88 tall, 8 above the content bottom (y 536)
+-constexpr RectF kTriggerType {16, kRowY, 352, 88}, kLength {384, kRowY, 104, 88}, kBar {504, kRowY, 488, 88},
+-    kClear {1008, kRowY, 120, 88}, kQuantize {1144, kRowY, 120, 88};
+-enum Control { kType, kLen, kBarRow, kClearBtn, kQuantizeBtn, kControls };
++constexpr RectF kTriggerType {16, kRowY, 244, 88}, kLength {268, kRowY, 100, 88}, kBar {376, kRowY, 272, 88},
++    kClear {656, kRowY, 96, 88}, kQuantize {760, kRowY, 104, 88},
++    kMode {872, kRowY, 132, 88}, kDensity {1012, kRowY, 116, 88}, kGenerate {1136, kRowY, 128, 88};
++enum Control { kType, kLen, kBarRow, kClearBtn, kQuantizeBtn, kModeBtn, kDensityBtn, kGenerateBtn, kControls };
++constexpr std::string_view kGeneratorModes[] = {"EUCLID", "RANDOM", "MARKOV", "TURING", "SCULPT"};
+ constexpr std::string_view kTypes[] = {"FULL", "HALF", "PARAM"};
+-constexpr std::string_view kBars[] = {"BAR1", "BAR2", "BAR3", "BAR4"};
++constexpr std::string_view kBars[] = {"B1", "B2", "B3", "B4"};
+ constexpr std::string_view kColumnIds[3] = {"seq.offset", "seq.retriggerCount", "seq.retriggerSpeed"};
+ constexpr int kTargetColumns = 3, kColShift = 3, kBarsMax = core::kStepsPerPattern / kStepsPerBar;
+ constexpr double kLongPressMs = 500;
+@@ -108,7 +110,15 @@
+         Button::draw(dl, ctx, kClear,
+                      {"CLEAR", ButtonStyle::Plain, false, pressed_ == kClearBtn, focus_ == kClearBtn, "TRIGGERS"});
+         Button::draw(dl, ctx, kQuantize,
+-                     {"QUANTIZE", ButtonStyle::Plain, false, pressed_ == kQuantizeBtn, focus_ == kQuantizeBtn});
++                     {"QUANT", ButtonStyle::Plain, false, pressed_ == kQuantizeBtn, focus_ == kQuantizeBtn});
++        Button::draw(dl, ctx, kMode, {"MODE", ButtonStyle::Plain, false, false, focus_ == kModeBtn,
++                     kGeneratorModes[generatorMode_]});
++        char density[16];
++        std::snprintf(density, sizeof density, "%d%%", generatorDensity_);
++        Button::draw(dl, ctx, kDensity, {"DENSITY", densityEditing_ ? ButtonStyle::Primary : ButtonStyle::Plain,
++                     false, false, focus_ == kDensityBtn, density});
++        Button::draw(dl, ctx, kGenerate, {"IGNIS", ButtonStyle::Primary, false, false, focus_ == kGenerateBtn,
++                     "GENERATE"});
+     }
+ 
+     bool dirty(double) const override { return targets_ != 0 || (host_ != nullptr && host_->state().playing); }
+@@ -131,7 +141,9 @@
+         {
+             if (editing_) // LENGTH: a step per detent, 1–64
+                 stepLength(e.value);
+-            else // TRIGGER TYPE → LENGTH → BAR → CLEAR → QUANTIZE
++            else if (densityEditing_)
++                generatorDensity_ = std::clamp(generatorDensity_ + e.value, 0, 100);
++            else // navigate the row
+                 focus_ = std::clamp(focus_ + e.value, 0, kControls - 1);
+             return true;
+         }
+@@ -308,6 +320,8 @@
+     {
+         if (control != kLen)
+             editing_ = false;
++        if (control != kDensityBtn)
++            densityEditing_ = false;
+         switch (control)
+         {
+         case kType:
+@@ -329,6 +343,18 @@
+             break;
+         case kQuantizeBtn:
+             quantize();
++            break;
++        case kModeBtn:
++            generatorMode_ = (generatorMode_ + 1) % static_cast<int>(std::size(kGeneratorModes));
++            break;
++        case kDensityBtn:
++            if (densityEditing_ && segment != 1 && segment >= 0)
++                generatorDensity_ = std::clamp(generatorDensity_ + (segment == 0 ? -5 : 5), 0, 100);
++            else
++                densityEditing_ = !densityEditing_;
++            break;
++        case kGenerateBtn:
++            host_->command({"seq.generate", host_->state().selectedTrack - 1, generatorMode_, generatorDensity_});
+             break;
+         default:
+             break;
+@@ -435,6 +461,12 @@
+             pressed_ = kQuantizeBtn;
+             activate(kQuantizeBtn, -1);
+         }
++        else if (contains(kMode, x, y))
++            activate(kModeBtn, -1);
++        else if (const int third = segmentAt(kDensity, 3, x, y); third >= 0)
++            activate(kDensityBtn, third);
++        else if (contains(kGenerate, x, y))
++            activate(kGenerateBtn, -1);
+         else
+             return false;
+         return true;
+@@ -455,6 +487,8 @@
+     ScreenHost* host_;
+     mutable StepGridModel model_ {};
+     std::uint64_t targets_ = 0; // bit s = pattern step s (0-based) is a target
++    int generatorMode_ = 0, generatorDensity_ = 50;
++    bool densityEditing_ = false;
+     int focus_ = kType;         // TRIGGER TYPE has the focus on entry (mockup)
+     bool editing_ = false;      // LENGTH takes the rotary's turns
+     int pressed_ = -1;
